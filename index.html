@@ -736,7 +736,7 @@ const platTex=new THREE.CanvasTexture(platCanvas);platTex.colorSpace=THREE.SRGBC
 const numberPlate=carBox(trunkGroup,.44,.11,.012,0xffffff,0,-.76,.805,new THREE.MeshStandardMaterial({map:platTex,roughness:.8}));numberPlate.rotation.x=-.33;
 const trunkOutlines=[addOutline(trunkGroup,trunkPanel),addOutline(trunkGroup,trunkGlass)];doorOutlines.push(...trunkOutlines);doorInteractMeshes.push(trunkPanel,trunkGlass);
 let trunkOpen=0,trunkTarget=0;
-// ---- rear end: valance, bumper, lights (a separate crumple group) ----
+// ---- rear end: valance, bumper, lights ----
 const rearDamageGroup=new THREE.Group();rearDamageGroup.position.set(0,.5,1.40);carVisual.add(rearDamageGroup);
 const rearAbs=new THREE.Group();rearAbs.position.set(0,-.5,-1.40);rearDamageGroup.add(rearAbs);
 const bootLip=carBox(rearAbs,1.50,.13,.08,0x86473a,0,.515,1.81,carPaintMat);
