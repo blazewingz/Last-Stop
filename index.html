@@ -1,0 +1,561 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>Last Stop — Multiplayer Test</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #000; }
+  body { font-family: Arial, Helvetica, sans-serif; color: #ddd; }
+  canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; cursor: crosshair; }
+  #status {
+    position: fixed; top: 13px; left: 15px; z-index: 2;
+    color: #858585; font: 11px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace;
+    letter-spacing: .08em; text-transform: uppercase; pointer-events: none;
+  }
+  #status .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #777; margin: 0 7px 0 0; vertical-align: 1px; }
+  #status.connected .dot { background: #77d68b; }
+  #status.error .dot { background: #e16b6b; }
+  #help {
+    position: fixed; bottom: 13px; left: 15px; z-index: 2;
+    color: #555; font: 11px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+    pointer-events: none;
+  }
+  #notice {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%,-50%);
+    color: #777; font: 12px ui-monospace, SFMono-Regular, Consolas, monospace;
+    text-align: center; pointer-events: none; white-space: pre-line;
+    opacity: 0; transition: opacity .15s ease;
+  }
+  #notice.show { opacity: 1; }
+  #error {
+    display: none; position: fixed; left: 50%; top: 50%; transform: translate(-50%,-50%);
+    width: min(430px, calc(100vw - 36px)); padding: 16px 18px;
+    color: #aaa; background: #111; border: 1px solid #333;
+    font: 12px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+    white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  #error.show { display: block; }
+  @media (max-width: 600px) {
+    #status { top: 10px; left: 10px; }
+    #help { bottom: 9px; left: 10px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Last Stop multiplayer test"></canvas>
+<div id="status"><span class="dot"></span><span id="statusText">CONNECTING</span></div>
+<div id="help">WASD / ARROWS — MOVE &nbsp;·&nbsp; MOUSE — AIM &nbsp;·&nbsp; CLICK / F / SPACE — PUNCH</div>
+<div id="notice"></div>
+<div id="error"></div>
+
+<script>
+(() => {
+  'use strict';
+
+  // One intentionally shared public test room. Do not send personal information here.
+  const BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
+  const ROOM_TOPIC = 'blazewingz/laststop/multiplayer-test/one-lobby-v1';
+  const WORLD = { width: 1600, height: 900, margin: 46 };
+  const PLAYER_SIZE = 25;
+  const MOVE_SPEED = 235;
+  const BOOST_SPEED = 390;
+  const PUNCH_RANGE = 52;
+  const PUNCH_HALF_WIDTH = 22;
+  const PUNCH_COOLDOWN = 430;
+  const RESPAWN_MS = 5000;
+  const BOOST_MS = 6500;
+  const STATE_INTERVAL_MS = 100;
+  const REMOTE_TIMEOUT_MS = 6500;
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const statusEl = document.getElementById('status');
+  const statusText = document.getElementById('statusText');
+  const noticeEl = document.getElementById('notice');
+  const errorEl = document.getElementById('error');
+
+  let dpr = 1;
+  let viewWidth = 1;
+  let viewHeight = 1;
+  let scale = 1;
+  let offsetX = 0;
+  let offsetY = 0;
+  let mqttClient = null;
+  let connected = false;
+  let localPunchUntil = 0;
+  let lastPunchAt = 0;
+  let punchSequence = 0;
+  let nextStateAt = 0;
+  let nextCrateRollAt = Date.now() + 14000;
+  let lastFrameAt = performance.now();
+  let noticeTimer = 0;
+  let pointer = { x: WORLD.width / 2, y: WORLD.height / 2 };
+  const keys = new Set();
+  const remotePlayers = new Map();
+  const seenPunches = new Map();
+  const receivedCrates = new Set();
+  let crate = null;
+
+  const randomId = () => {
+    const bytes = new Uint8Array(8);
+    if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(bytes);
+    else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  };
+  const id = randomId();
+  const local = {
+    id,
+    x: WORLD.width / 2 + (Math.random() - 0.5) * 150,
+    y: WORLD.height / 2 + (Math.random() - 0.5) * 150,
+    angle: 0,
+    hp: 5,
+    alive: true,
+    respawnAt: 0,
+    boostUntil: 0,
+    hitUntil: 0,
+    punchUntil: 0,
+    lastSeen: Date.now()
+  };
+
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    viewWidth = Math.max(1, rect.width);
+    viewHeight = Math.max(1, rect.height);
+    dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.round(viewWidth * dpr);
+    canvas.height = Math.round(viewHeight * dpr);
+    scale = Math.min(viewWidth / WORLD.width, viewHeight / WORLD.height);
+    offsetX = (viewWidth - WORLD.width * scale) / 2;
+    offsetY = (viewHeight - WORLD.height * scale) / 2;
+  }
+  window.addEventListener('resize', resize, { passive: true });
+  resize();
+
+  function setStatus(text, mode = '') {
+    statusText.textContent = text;
+    statusEl.className = mode;
+  }
+  function showNotice(text) {
+    noticeEl.textContent = text;
+    noticeEl.classList.add('show');
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => noticeEl.classList.remove('show'), 1100);
+  }
+  function showError(text) {
+    errorEl.textContent = text;
+    errorEl.classList.add('show');
+    setStatus('CONNECTION ERROR', 'error');
+  }
+  function publish(payload) {
+    if (!mqttClient || !connected) return;
+    try {
+      mqttClient.publish(ROOM_TOPIC, JSON.stringify(payload), { qos: 0, retain: false });
+    } catch (err) {
+      console.warn('Multiplayer publish failed:', err);
+    }
+  }
+  function currentCratePacket() {
+    return crate ? { id: crate.id, x: crate.x, y: crate.y, createdAt: crate.createdAt } : null;
+  }
+  function publishState() {
+    publish({
+      type: 'state', id: local.id, x: local.x, y: local.y, angle: local.angle,
+      hp: local.hp, alive: local.alive, respawnAt: local.respawnAt,
+      boostUntil: local.boostUntil, crate: currentCratePacket(), sentAt: Date.now()
+    });
+  }
+  function validNumber(n) { return Number.isFinite(n); }
+
+  function connectMultiplayer() {
+    if (!window.mqtt || typeof window.mqtt.connect !== 'function') {
+      showError('The multiplayer library did not load.\nCheck your internet connection, refresh, and try again.');
+      return;
+    }
+    setStatus('CONNECTING TO SHARED LOBBY');
+    const clientId = 'bw' + id.slice(0, 12);
+    mqttClient = window.mqtt.connect(BROKER_URL, {
+      clientId,
+      username: 'emqx_test',
+      password: 'emqx_test',
+      clean: true,
+      keepalive: 25,
+      connectTimeout: 12000,
+      reconnectPeriod: 2200,
+      resubscribe: true,
+      protocolVersion: 4
+    });
+
+    mqttClient.on('connect', () => {
+      connected = true;
+      errorEl.classList.remove('show');
+      mqttClient.subscribe(ROOM_TOPIC, { qos: 0 }, err => {
+        if (err) {
+          showError('Could not join the shared lobby.\n' + (err.message || String(err)));
+          return;
+        }
+        setStatus('CONNECTED · 1 PLAYER', 'connected');
+        publish({ type: 'hello', id: local.id, sentAt: Date.now() });
+        publishState();
+      });
+    });
+    mqttClient.on('reconnect', () => {
+      connected = false;
+      setStatus('RECONNECTING');
+    });
+    mqttClient.on('offline', () => {
+      connected = false;
+      setStatus('OFFLINE');
+    });
+    mqttClient.on('close', () => {
+      connected = false;
+      if (!errorEl.classList.contains('show')) setStatus('DISCONNECTED');
+    });
+    mqttClient.on('error', err => {
+      console.warn('Multiplayer connection error:', err);
+      if (!connected) setStatus('RETRYING CONNECTION');
+    });
+    mqttClient.on('message', (_topic, raw) => {
+      let packet;
+      try { packet = JSON.parse(raw.toString()); } catch { return; }
+      if (!packet || packet.id === local.id || typeof packet.id !== 'string') return;
+      handlePacket(packet);
+    });
+  }
+
+  function handlePacket(packet) {
+    const now = Date.now();
+    if (packet.type === 'hello') {
+      publishState();
+      return;
+    }
+    if (packet.type === 'state') {
+      if (![packet.x, packet.y, packet.angle].every(validNumber)) return;
+      let p = remotePlayers.get(packet.id);
+      if (!p) {
+        p = {
+          id: packet.id, x: packet.x, y: packet.y, drawX: packet.x, drawY: packet.y,
+          angle: packet.angle, hp: 5, alive: true, respawnAt: 0, boostUntil: 0,
+          hitUntil: 0, punchUntil: 0, lastSeen: now
+        };
+        remotePlayers.set(packet.id, p);
+      }
+      p.x = Math.max(0, Math.min(WORLD.width, packet.x));
+      p.y = Math.max(0, Math.min(WORLD.height, packet.y));
+      p.angle = packet.angle;
+      p.hp = Math.max(0, Math.min(5, Number(packet.hp) || 0));
+      p.alive = packet.alive !== false;
+      p.respawnAt = Number(packet.respawnAt) || 0;
+      p.boostUntil = Number(packet.boostUntil) || 0;
+      p.lastSeen = now;
+      if (packet.crate && typeof packet.crate.id === 'string' && validNumber(packet.crate.x) && validNumber(packet.crate.y)) {
+        if (!crate) crate = { ...packet.crate };
+      }
+      updateStatusCount();
+      return;
+    }
+    if (packet.type === 'punch') {
+      handleIncomingPunch(packet);
+      const p = remotePlayers.get(packet.id);
+      if (p) p.punchUntil = performance.now() + 190;
+      return;
+    }
+    if (packet.type === 'crate-spawn') {
+      if (typeof packet.crateId !== 'string' || !validNumber(packet.x) || !validNumber(packet.y)) return;
+      if (!crate && !receivedCrates.has(packet.crateId)) {
+        crate = { id: packet.crateId, x: packet.x, y: packet.y, createdAt: now };
+      }
+      return;
+    }
+    if (packet.type === 'crate-pickup') {
+      if (crate && crate.id === packet.crateId) crate = null;
+      return;
+    }
+    if (packet.type === 'leave') {
+      remotePlayers.delete(packet.id);
+      updateStatusCount();
+    }
+  }
+
+  function updateStatusCount() {
+    if (!connected) return;
+    const count = remotePlayers.size + 1;
+    setStatus(`CONNECTED · ${count} PLAYER${count === 1 ? '' : 'S'}`, 'connected');
+  }
+
+  function handleIncomingPunch(packet) {
+    if (!local.alive || !validNumber(packet.x) || !validNumber(packet.y) || !validNumber(packet.angle)) return;
+    const seqKey = String(packet.id);
+    const previous = seenPunches.get(seqKey) || 0;
+    const seq = Number(packet.seq) || 0;
+    if (seq <= previous) return;
+    seenPunches.set(seqKey, seq);
+
+    const dx = local.x - packet.x;
+    const dy = local.y - packet.y;
+    const forward = dx * Math.cos(packet.angle) + dy * Math.sin(packet.angle);
+    const side = Math.abs(-dx * Math.sin(packet.angle) + dy * Math.cos(packet.angle));
+    const distance = Math.hypot(dx, dy);
+    if (distance > PUNCH_RANGE || forward < -4 || forward > PUNCH_RANGE || side > PUNCH_HALF_WIDTH) return;
+
+    local.hp = Math.max(0, local.hp - 1);
+    local.hitUntil = performance.now() + 180;
+    if (local.hp <= 0) {
+      local.alive = false;
+      local.respawnAt = Date.now() + RESPAWN_MS;
+      local.hp = 0;
+      showNotice('KNOCKED OUT');
+    } else {
+      showNotice(`${local.hp} / 5`);
+    }
+    publishState();
+  }
+
+  function punch() {
+    const now = performance.now();
+    if (!local.alive || now - lastPunchAt < PUNCH_COOLDOWN) return;
+    lastPunchAt = now;
+    local.punchUntil = now + 190;
+    localPunchUntil = now + 190;
+    punchSequence++;
+    publish({
+      type: 'punch', id: local.id, seq: punchSequence,
+      x: local.x, y: local.y, angle: local.angle, sentAt: Date.now()
+    });
+  }
+
+  function getWorldPointer(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const x = (clientX - rect.left - offsetX) / scale;
+    const y = (clientY - rect.top - offsetY) / scale;
+    return { x, y };
+  }
+  canvas.addEventListener('pointermove', event => {
+    pointer = getWorldPointer(event.clientX, event.clientY);
+    local.angle = Math.atan2(pointer.y - local.y, pointer.x - local.x);
+  });
+  canvas.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    pointer = getWorldPointer(event.clientX, event.clientY);
+    local.angle = Math.atan2(pointer.y - local.y, pointer.x - local.x);
+    punch();
+    canvas.setPointerCapture?.(event.pointerId);
+  });
+
+  window.addEventListener('keydown', event => {
+    const key = event.key.toLowerCase();
+    if (['w','a','s','d','arrowup','arrowdown','arrowleft','arrowright',' ','f'].includes(key)) event.preventDefault();
+    if ((key === 'f' || key === ' ') && !event.repeat) punch();
+    keys.add(key);
+  });
+  window.addEventListener('keyup', event => keys.delete(event.key.toLowerCase()));
+  window.addEventListener('blur', () => keys.clear());
+  window.addEventListener('beforeunload', () => {
+    publish({ type: 'leave', id: local.id });
+    try { mqttClient?.end(true); } catch { /* page is closing */ }
+  });
+
+  function spawnCrate() {
+    if (crate || !connected) return;
+    const crateId = randomId();
+    const x = 130 + Math.random() * (WORLD.width - 260);
+    const y = 130 + Math.random() * (WORLD.height - 260);
+    crate = { id: crateId, x, y, createdAt: Date.now() };
+    publish({ type: 'crate-spawn', id: local.id, crateId, x, y, sentAt: Date.now() });
+  }
+
+  function maybeManageCrates(now) {
+    if (!connected || crate || now < nextCrateRollAt) return;
+    const liveIds = [local.id, ...Array.from(remotePlayers.values()).filter(p => now - p.lastSeen < REMOTE_TIMEOUT_MS).map(p => p.id)].sort();
+    if (liveIds[0] !== local.id) return;
+    nextCrateRollAt = now + 15000 + Math.random() * 9000;
+    // A low-probability drop keeps the test arena mostly empty.
+    if (Math.random() < 0.28) spawnCrate();
+  }
+
+  function update(dt, now) {
+    if (local.alive) {
+      let dx = 0, dy = 0;
+      if (keys.has('w') || keys.has('arrowup')) dy -= 1;
+      if (keys.has('s') || keys.has('arrowdown')) dy += 1;
+      if (keys.has('a') || keys.has('arrowleft')) dx -= 1;
+      if (keys.has('d') || keys.has('arrowright')) dx += 1;
+      const len = Math.hypot(dx, dy);
+      if (len > 0) {
+        dx /= len; dy /= len;
+        const speed = now < local.boostUntil ? BOOST_SPEED : MOVE_SPEED;
+        local.x += dx * speed * dt;
+        local.y += dy * speed * dt;
+        if (!pointer || (Math.abs(pointer.x - local.x) + Math.abs(pointer.y - local.y) < 3)) local.angle = Math.atan2(dy, dx);
+      }
+      local.x = Math.max(WORLD.margin, Math.min(WORLD.width - WORLD.margin, local.x));
+      local.y = Math.max(WORLD.margin, Math.min(WORLD.height - WORLD.margin, local.y));
+    } else if (Date.now() >= local.respawnAt) {
+      local.alive = true;
+      local.hp = 5;
+      local.respawnAt = 0;
+      local.x = WORLD.width / 2 + (Math.random() - 0.5) * 220;
+      local.y = WORLD.height / 2 + (Math.random() - 0.5) * 220;
+      showNotice('RESPAWNED');
+      publishState();
+    }
+
+    if (crate && local.alive && Math.hypot(local.x - crate.x, local.y - crate.y) < 29) {
+      const collected = crate;
+      crate = null;
+      local.boostUntil = Date.now() + BOOST_MS;
+      publish({ type: 'crate-pickup', id: local.id, crateId: collected.id, sentAt: Date.now() });
+      showNotice('SPEED BOOST');
+      publishState();
+    }
+
+    const nowMs = Date.now();
+    for (const [playerId, p] of remotePlayers) {
+      if (nowMs - p.lastSeen > REMOTE_TIMEOUT_MS) remotePlayers.delete(playerId);
+      p.drawX += (p.x - p.drawX) * Math.min(1, dt * 14);
+      p.drawY += (p.y - p.drawY) * Math.min(1, dt * 14);
+    }
+    for (const [playerId, seq] of seenPunches) {
+      if (seq > 1_000_000_000) seenPunches.delete(playerId);
+    }
+    maybeManageCrates(nowMs);
+    updateStatusCount();
+
+    if (connected && nowMs >= nextStateAt) {
+      publishState();
+      nextStateAt = nowMs + STATE_INTERVAL_MS;
+    }
+  }
+
+  function drawPlayer(p, isLocal, now) {
+    const color = isLocal ? '#ff8b32' : '#4199ff';
+    const dead = !p.alive;
+    ctx.save();
+    ctx.translate(p.drawX ?? p.x, p.drawY ?? p.y);
+    ctx.rotate(p.angle || 0);
+    ctx.globalAlpha = dead ? 0.25 : 1;
+
+    // Two simple arms ending in visible square fists.
+    ctx.lineCap = 'square';
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(-3, -7); ctx.lineTo(13, -14);
+    ctx.moveTo(-3, 7); ctx.lineTo(13, 14);
+    ctx.stroke();
+
+    const punching = (isLocal ? localPunchUntil : p.punchUntil) > now;
+    ctx.beginPath();
+    ctx.lineWidth = 5;
+    ctx.moveTo(4, -7); ctx.lineTo(punching ? 32 : 15, -10);
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.fillRect((punching ? 29 : 12), -14, 9, 9);
+    ctx.fillRect(10, 10, 9, 9);
+
+    ctx.fillStyle = color;
+    ctx.fillRect(-PLAYER_SIZE / 2, -PLAYER_SIZE / 2, PLAYER_SIZE, PLAYER_SIZE);
+    ctx.strokeStyle = dead ? '#777' : 'rgba(255,255,255,.26)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(-PLAYER_SIZE / 2 + .5, -PLAYER_SIZE / 2 + .5, PLAYER_SIZE - 1, PLAYER_SIZE - 1);
+
+    if (now < (p.hitUntil || 0)) {
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(-PLAYER_SIZE / 2 - 4, -PLAYER_SIZE / 2 - 4, PLAYER_SIZE + 8, PLAYER_SIZE + 8);
+    }
+    ctx.restore();
+
+    if (!dead) {
+      const barW = 30, barH = 3;
+      const hp = Math.max(0, Math.min(5, p.hp ?? 5));
+      ctx.fillStyle = '#303030';
+      ctx.fillRect((p.drawX ?? p.x) - barW / 2, (p.drawY ?? p.y) - 27, barW, barH);
+      ctx.fillStyle = isLocal ? '#ffb16d' : '#79b9ff';
+      ctx.fillRect((p.drawX ?? p.x) - barW / 2, (p.drawY ?? p.y) - 27, barW * (hp / 5), barH);
+    }
+  }
+
+  function drawCrate(now) {
+    if (!crate) return;
+    const pulse = 1 + Math.sin(now / 180) * 0.08;
+    ctx.save();
+    ctx.translate(crate.x, crate.y);
+    ctx.scale(pulse, pulse);
+    ctx.strokeStyle = '#9bcb78';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(-12, -12, 24, 24);
+    ctx.beginPath();
+    ctx.moveTo(-8, -8); ctx.lineTo(8, 8);
+    ctx.moveTo(8, -8); ctx.lineTo(-8, 8);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function render(now) {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, viewWidth, viewHeight);
+    ctx.save();
+    ctx.translate(offsetX, offsetY);
+    ctx.scale(scale, scale);
+
+    drawCrate(now);
+    for (const p of remotePlayers.values()) drawPlayer(p, false, now);
+    drawPlayer(local, true, now);
+
+    if (!local.alive) {
+      const remaining = Math.max(0, Math.ceil((local.respawnAt - Date.now()) / 1000));
+      ctx.fillStyle = '#8a8a8a';
+      ctx.font = '12px ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`RESPAWN ${remaining}`, local.x, local.y + 43);
+    }
+    if (Date.now() < local.boostUntil) {
+      ctx.fillStyle = '#9bcb78';
+      ctx.font = '10px ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('BOOST', local.x, local.y + 42);
+    }
+    ctx.restore();
+  }
+
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0, (now - lastFrameAt) / 1000));
+    lastFrameAt = now;
+    update(dt, now);
+    render(now);
+    requestAnimationFrame(frame);
+  }
+
+  function loadMqttFallback() {
+    const urls = [
+      'https://cdn.jsdelivr.net/npm/mqtt@5.10.4/dist/mqtt.min.js',
+      'https://unpkg.com/mqtt@5.10.4/dist/mqtt.min.js'
+    ];
+    let index = 0;
+    const tryNext = () => {
+      if (window.mqtt) { connectMultiplayer(); return; }
+      if (index >= urls.length) {
+        showError('Could not load the multiplayer library.\nCheck your internet connection or CDN access, then refresh.');
+        return;
+      }
+      const script = document.createElement('script');
+      script.src = urls[index++];
+      script.async = true;
+      script.onload = () => window.mqtt ? connectMultiplayer() : tryNext();
+      script.onerror = tryNext;
+      document.head.appendChild(script);
+    };
+    tryNext();
+  }
+
+  requestAnimationFrame(frame);
+  loadMqttFallback();
+})();
+</script>
+</body>
+</html>
