@@ -1722,7 +1722,7 @@ const netGame=(()=>{
        will:{topic:ownTopic,payload:JSON.stringify({v:1,id,left:true,ts:Date.now()}),qos:0,retain:true}});
      client.on('connect',()=>{
        connected=true;status('ONLINE',true);
-       client.subscribe([PLAYERS+' +'.replace(' ','') ,EVENTS],{qos:0},()=>{publishState();});
+       client.subscribe([PLAYERS+'/#',EVENTS],{qos:0},()=>{publishState();});
      });
      client.on('reconnect',()=>{connected=false;status('RECONNECTING');});
      client.on('offline',()=>{connected=false;status('OFFLINE · RETRYING');});
